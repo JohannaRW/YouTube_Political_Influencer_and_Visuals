@@ -1,0 +1,661 @@
+import pandas as pd
+import subprocess
+import os
+import re
+import csv
+import sys
+
+
+CSV_PATH = r"C:\Users\zime9516\Desktop\Projekt Patrick\Listen\yt_political_videos.csv"
+
+OUTPUT_FOLDER = r"C:\Users\zime9516\Desktop\Projekt Patrick\Listen\cut_frames"
+
+RESULT_CSV = os.path.join(OUTPUT_FOLDER, "cuts.csv")
+STATUS_CSV = os.path.join(OUTPUT_FOLDER, "processing_status.csv")
+
+# Fester Pfad zu FFmpeg
+FFMPEG_PATH = (
+    r"C:\Users\zime9516\AppData\Local\Microsoft\WinGet\Packages"
+    r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
+    r"\ffmpeg-9.0.1-full_build\bin\ffmpeg.exe"
+)
+
+
+# Empfindlichkeit der Schnitterkennung
+# niedriger = mehr erkannte Schnitte
+SCENE_THRESHOLD = 0.30
+
+# Für Schnitterkennung reicht geringe Auflösung
+VIDEO_HEIGHT = 360
+
+
+def get_video_id(url):
+    """
+    Extrahiert die YouTube-Video-ID aus verschiedenen URL-Formaten.
+    """
+
+    patterns = [
+        r"(?:youtube\.com/watch\?.*?v=)([^&]+)",
+        r"(?:youtu\.be/)([^?&/]+)",
+        r"(?:youtube\.com/shorts/)([^?&/]+)",
+        r"(?:youtube\.com/embed/)([^?&/]+)"
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, str(url))
+
+        if match:
+            return match.group(1)
+
+    return None
+
+
+def check_programs():
+    """
+    Prüft vor dem Start, ob FFmpeg vorhanden ist
+    und ob yt-dlp in der aktuellen Python-Umgebung funktioniert.
+    """
+
+    print("Prüfe benötigte Programme ...")
+
+    # FFmpeg prüfen
+    if not os.path.isfile(FFMPEG_PATH):
+        raise FileNotFoundError(
+            f"FFmpeg wurde nicht gefunden:\n{FFMPEG_PATH}"
+        )
+
+    print("FFmpeg gefunden:")
+    print(FFMPEG_PATH)
+
+
+    # yt-dlp prüfen
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "--version"
+            ],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+        version = result.stdout.strip()
+
+        print(f"yt-dlp gefunden: {version}")
+
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            "yt-dlp konnte nicht gestartet werden.\n"
+            f"{e.stderr}"
+        )
+
+    print("Python:")
+    print(sys.executable)
+    print()
+
+
+def get_stream_url(youtube_url):
+    """
+    yt-dlp ermittelt eine direkte Video-Stream-URL.
+    Bevorzugt Video <= 360p.
+    """
+
+    command = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "-f",
+        (
+            f"bestvideo[height<={VIDEO_HEIGHT}]"
+            f"/best[height<={VIDEO_HEIGHT}]"
+            f"/worst"
+        ),
+        "-g",
+        "--no-playlist",
+        youtube_url
+    ]
+
+    print("Ermittle Video-Stream mit yt-dlp ...")
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            "yt-dlp konnte den Video-Stream nicht ermitteln.\n"
+            f"{e.stderr}"
+        )
+
+    urls = [
+        line.strip()
+        for line in result.stdout.splitlines()
+        if line.strip()
+    ]
+
+    if not urls:
+        raise RuntimeError(
+            "Keine Stream-URL gefunden."
+        )
+
+    print("Stream-URL erfolgreich ermittelt.")
+
+    return urls[0]
+
+
+def analyze_video(url, video_id, video_number):
+    """
+    Streamt das Video direkt zu FFmpeg und exportiert Frames
+    am Videoanfang und an erkannten Szenenwechseln.
+
+    Falls kein Schnitt erkannt wird, wird dies als gültiges
+    Ergebnis behandelt und nicht als Fehler.
+    """
+
+    video_folder = os.path.join(
+        OUTPUT_FOLDER,
+        f"{video_number:04d}_{video_id}"
+    )
+
+    existing = folders_by_id.get(video_id, [])
+    if len(existing) == 1:
+        video_folder = existing[0]
+
+    os.makedirs(
+        video_folder,
+        exist_ok=True
+    )
+
+    # Alte Cut-Bilder entfernen
+
+    for filename in os.listdir(video_folder):
+
+        if (
+            filename.lower().startswith("cut_")
+            and filename.lower().endswith(".jpg")
+        ):
+
+            os.remove(
+                os.path.join(
+                    video_folder,
+                    filename
+                )
+            )
+
+
+    # Stream-URL holen
+    stream_url = get_stream_url(url)
+
+    # Ausgabe-Dateien
+    output_pattern = os.path.join(
+        video_folder,
+        "cut_%05d.jpg"
+    )
+
+
+    # FFmpeg-Filter
+    filter_string = (
+        f"select='eq(n,0)+gt(scene,{SCENE_THRESHOLD})',"
+        f"showinfo"
+    )
+
+
+    # FFmpeg-Befehl
+    command = [
+        FFMPEG_PATH,
+
+        "-hide_banner",
+
+        "-loglevel",
+        "info",
+
+        "-i",
+        stream_url,
+
+        "-map", "0:v:0",
+
+        "-vf",
+        filter_string,
+
+        "-fps_mode",
+        "vfr",
+
+        "-q:v",
+        "2",
+
+        "-start_number", "0",
+
+        output_pattern,
+
+        "-y"
+    ]
+
+    print("Starte FFmpeg-Schnitterkennung ...")
+
+    try:
+
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+    except subprocess.CalledProcessError as e:
+
+        ffmpeg_output = e.stderr or ""
+
+        # 0 Schnitte = gültiges Ergebnis
+
+        # Echter FFmpeg-Fehler
+
+        print()
+        print("FFmpeg-Ausgabe:")
+        print(ffmpeg_output)
+
+        raise RuntimeError(
+            f"FFmpeg wurde mit Fehlercode "
+            f"{e.returncode} beendet."
+        )
+
+    # Zeitstempel aus showinfo lesen
+
+    timestamps = []
+
+    for line in result.stderr.splitlines():
+
+        match = re.search(
+            r"pts_time:([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
+            line
+        )
+
+        if match:
+            timestamps.append(
+                float(match.group(1))
+            )
+
+    print("FFmpeg-Verarbeitung abgeschlossen.")
+
+    print(
+        f"Zeitstempel durch FFmpeg erkannt: "
+        f"{len(timestamps)}"
+    )
+
+    if not timestamps:
+        raise RuntimeError("Kein erster Videoframe erkannt.")
+
+    # Zeit relativ zum ersten dekodierten Frame.
+    start = timestamps[0]
+    timestamps = [t - start for t in timestamps]
+    return video_folder, timestamps
+
+
+def seconds_to_time(seconds):
+    """
+    Sekunden -> HH:MM:SS.sss
+    """
+
+    hours = int(
+        seconds // 3600
+    )
+
+    minutes = int(
+        (seconds % 3600) // 60
+    )
+
+    secs = seconds % 60
+
+    return (
+        f"{hours:02d}:"
+        f"{minutes:02d}:"
+        f"{secs:06.3f}"
+    )
+
+# START
+
+os.makedirs(
+    OUTPUT_FOLDER,
+    exist_ok=True
+)
+
+# Programme prüfen
+check_programs()
+
+# CSV einlesen
+df = pd.read_csv(
+    CSV_PATH,
+    skip_blank_lines=False
+)
+
+if "url" not in df.columns:
+    raise ValueError(
+        "Die CSV enthält keine Spalte namens 'url'."
+    )
+
+# Alle Datenzeilen der CSV verarbeiten
+df_test = df.copy()
+
+print()
+print("=" * 70)
+
+print(
+    f"Verarbeite alle {len(df_test)} Datenzeilen der CSV"
+)
+
+print(
+    f"Scene Threshold: {SCENE_THRESHOLD}"
+)
+
+print(
+    f"Ausgabe: {OUTPUT_FOLDER}"
+)
+
+print("=" * 70)
+print()
+
+
+
+# ERGEBNISDATEIEN INITIALISIEREN
+def initialize_csv(path, columns):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f).writerow(columns)
+
+
+def read_rows(path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def remove_old_cut_rows(video_id):
+    # Verhindert doppelte Zeilen bei einem erneuten Versuch.
+    with open(RESULT_CSV, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        columns = reader.fieldnames
+        rows = [r for r in reader if r["video_id"] != video_id]
+    temp = RESULT_CSV + ".tmp"
+    with open(temp, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp, RESULT_CSV)
+
+
+initialize_csv(RESULT_CSV, [
+    "video_number", "video_id", "url", "cut_number",
+    "timestamp_seconds", "timestamp", "image_path"
+])
+initialize_csv(STATUS_CSV, [
+    "video_number", "video_id", "url", "status",
+    "number_of_cuts", "error"
+])
+
+# Ordner anhand der Video-ID finden, unabhängig von der laufenden Nummer.
+folders_by_id = {}
+for name in os.listdir(OUTPUT_FOLDER):
+    path = os.path.join(OUTPUT_FOLDER, name)
+    match = re.fullmatch(r"\d+_(.+)", name)
+    if match and os.path.isdir(path):
+        folders_by_id.setdefault(match.group(1), []).append(path)
+
+latest_status = {r["video_id"]: r for r in read_rows(STATUS_CSV)}
+cuts_by_id = {}
+for r in read_rows(RESULT_CSV):
+    cuts_by_id.setdefault(r["video_id"], []).append(r)
+
+
+def is_complete(video_id):
+    status = latest_status.get(video_id, {})
+    if status.get("status") != "success":
+        return False
+    try:
+        expected = int(status["number_of_cuts"])
+    except (ValueError, KeyError, TypeError):
+        return False
+    rows = cuts_by_id.get(video_id, [])
+    if expected < 0 or len(rows) != expected + 1:
+        return False
+    if {r.get("cut_number") for r in rows} != {str(i) for i in range(expected + 1)}:
+        return False
+    first = next(r for r in rows if r["cut_number"] == "0")
+    try:
+        if float(first["timestamp_seconds"]) != 0 or os.path.basename(first["image_path"]) != "cut_00000.jpg":
+            return False
+    except (ValueError, KeyError, TypeError):
+        return False
+    for folder in folders_by_id.get(video_id, []):
+        images = {os.path.normcase(os.path.abspath(os.path.join(folder, name)))
+                  for name in os.listdir(folder)
+                  if name.lower().startswith("cut_") and name.lower().endswith(".jpg")
+                  and os.path.isfile(os.path.join(folder, name))
+                  and os.path.getsize(os.path.join(folder, name)) > 0}
+        recorded = {os.path.normcase(os.path.abspath(r["image_path"])) for r in rows}
+        if len(images) == expected + 1 and images == recorded:
+            return True
+    return False
+
+
+completed_ids = {vid for vid in latest_status if is_complete(vid)}
+print(f"Bereits vollständig verarbeitet: {len(completed_ids)} Videos")
+
+
+# VIDEOS VERARBEITEN
+
+attempted = 0
+
+for video_number, (_, row) in enumerate(
+    df_test.iterrows(),
+    start=1
+):
+
+    url = "" if pd.isna(row["url"]) else str(row["url"]).strip()
+
+    video_id = get_video_id(
+        url
+    )
+
+    print()
+    print("-" * 70)
+
+    print(
+        f"Video {video_number}/{len(df_test)}"
+    )
+
+    print(url)
+
+
+    # Video-ID prüfen
+
+    if not video_id:
+
+        print(
+            "Keine Video-ID erkannt."
+        )
+
+        with open(
+            STATUS_CSV,
+            "a",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+
+            csv.writer(f).writerow([
+                video_number,
+                "",
+                url,
+                "invalid_url",
+                0,
+                "Keine Video-ID erkannt"
+            ])
+
+        continue
+
+    print(
+        f"Video-ID: {video_id}"
+    )
+
+    if video_id in completed_ids:
+        print("ÜBERSPRUNGEN: Video bereits vollständig verarbeitet.")
+        continue
+
+
+    # Video analysieren
+
+    attempted += 1
+
+    try:
+
+        # Status vor dem Versuch schreiben, damit ein Abbruch erkennbar bleibt.
+        with open(STATUS_CSV, "a", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f).writerow([video_number, video_id, url, "processing", 0, ""])
+
+        video_folder, timestamps = analyze_video(
+            url,
+            video_id,
+            video_number
+        )
+
+        # Bilder ermitteln
+        images = sorted([
+            filename
+            for filename in os.listdir(
+                video_folder
+            )
+            if (
+                filename.lower().startswith("cut_")
+                and filename.lower().endswith(".jpg")
+            )
+        ])
+
+        print(
+            f"Gespeicherte Bilder: {len(images)}"
+        )
+
+        print(
+            f"Gefundene Zeitstempel: {len(timestamps)}"
+        )
+
+        # Falls Anzahl leicht auseinanderläuft
+        n = min(
+            len(images),
+            len(timestamps)
+        )
+
+        print(
+            f"Erkannte Cuts: {max(0, n - 1)}"
+        )
+
+        if len(images) != len(timestamps):
+            raise RuntimeError("Anzahl Bilder und Zeitstempel stimmt nicht überein.")
+
+        if n == 0 or images[0] != "cut_00000.jpg":
+            raise RuntimeError("Erster Videoframe fehlt.")
+
+        remove_old_cut_rows(video_id)
+
+        # Cut-Daten speichern
+
+        with open(
+            RESULT_CSV,
+            "a",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+
+            writer = csv.writer(f)
+
+            for cut_number in range(n):
+
+                timestamp_seconds = (
+                    timestamps[
+                        cut_number
+                    ]
+                )
+
+                image_path = os.path.join(
+                    video_folder,
+                    images[
+                        cut_number
+                    ]
+                )
+
+                writer.writerow([
+                    video_number,
+                    video_id,
+                    url,
+                    cut_number,
+                    round(
+                        timestamp_seconds,
+                        3
+                    ),
+                    seconds_to_time(
+                        timestamp_seconds
+                    ),
+                    image_path
+                ])
+
+
+        # Status speichern
+
+        with open(
+            STATUS_CSV,
+            "a",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+
+            csv.writer(f).writerow([
+                video_number,
+                video_id,
+                url,
+                "success",
+                n - 1,
+                ""
+            ])
+
+        completed_ids.add(video_id)
+
+    except Exception as e:
+
+        print(
+            f"FEHLER: {e}"
+        )
+
+        with open(
+            STATUS_CSV,
+            "a",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+
+            csv.writer(f).writerow([
+                video_number,
+                video_id,
+                url,
+                "error",
+                0,
+                str(e)
+            ])
+
+
+print()
+print("=" * 70)
+print("VERARBEITUNG DER AUSGEWÄHLTEN DATENZEILEN ABGESCHLOSSEN")
+print()
+
+print("Cut-Daten:")
+print(RESULT_CSV)
+
+print()
+
+print("Status:")
+print(STATUS_CSV)
+
+print("=" * 70)
